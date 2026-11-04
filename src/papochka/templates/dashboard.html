@@ -10,7 +10,7 @@
   <script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js" defer></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
 </head>
-<body data-initial="{{ (user.username or '?')[0]|upper }}">
+<body data-initial="{{ (user.username or '?')[0]|upper }}" data-balance="{{ user.balance }}">
   <header class="topbar">
     <div class="left">
       <button class="icon-btn" id="sidebarToggle" title="Скрыть или показать чаты" aria-label="Скрыть или показать чаты">
@@ -20,7 +20,9 @@
       </button>
     </div>
     <div class="right">
-      <span class="credits">{{ user.balance }} кредитов</span>
+      <span class="credits" id="credits">{{ user.balance }} {{ user.balance|credits_word }}</span>
+      <button class="btn btn-accent" id="topUpBtn" type="button" title="Добавить 5 кредитов">+5</button>
+      <a href="/transactions" class="btn btn-ghost">Транзакции</a>
       <a href="/games" class="btn btn-ghost">Игры</a>
       <a href="/logout" class="btn btn-ghost">Выйти</a>
     </div>
@@ -105,17 +107,25 @@
               </svg>
             </button>
           </div>
-          <label class="model-pick" title="Модель ИИ">
-            <select id="modelSelect">
-              {% for id, label in models %}<option value="{{ id }}">{{ label }}</option>{% endfor %}
-            </select>
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-          </label>
+          <div class="input-options">
+            <div class="ai-mode" role="group" aria-label="Режим ИИ">
+              <button class="mode-btn active" type="button" data-mode="api" aria-pressed="true" title="Через API (1 запрос = 1 кредит)">API</button>
+              <button class="mode-btn" type="button" data-mode="local" aria-pressed="false" title="Локальная модель на этом компьютере (1 запрос = 1 кредит)">Локально</button>
+            </div>
+            <label class="model-pick" id="apiModelPick" title="Модель ИИ">
+              <select id="modelSelect">
+                {% for id, label in models %}<option value="{{ id }}">{{ label }}</option>{% endfor %}
+              </select>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </label>
+            <span class="local-model is-hidden" id="localModel" data-model="{{ local_model_id }}" data-label="{{ local_model }}">{{ local_model }} · локальная</span>
+          </div>
         </div>
       </main>
     </div>
   </div>
 
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script src="{{ url_for('static', filename='dashboard.js') }}" defer></script>
 </body>
 </html>

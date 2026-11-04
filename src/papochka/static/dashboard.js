@@ -11,6 +11,17 @@ const modelSelect = document.getElementById('modelSelect');
 const attachBtn = document.getElementById('attachBtn');
 const fileInput = document.getElementById('fileInput');
 const attachPreview = document.getElementById('attachPreview');
+const creditsEl = document.getElementById('credits');
+const topUpBtn = document.getElementById('topUpBtn');
+const toastEl = document.getElementById('toast');
+const apiModelPick = document.getElementById('apiModelPick');
+const localModel = document.getElementById('localModel');
+const modeButtons = document.querySelectorAll('.ai-mode .mode-btn');
+
+let balance = Number(document.body.dataset.balance || 0);
+let aiMode = 'api';
+let toastTimer;
+let localStatusToken = 0;
 
 const MAX_IMAGES = 3;
 const MAX_SIDE = 1280;   // картинки уменьшаем до этого размера перед отправкой
@@ -41,6 +52,98 @@ async function api(url, options = {}) {
   if (!res.ok || !json.success) throw new Error(json.error || 'Ошибка сервера');
   return json;
 }
+
+// ---------- Баланс ----------
+function creditsWord(n) {
+  const abs = Math.abs(Number(n) || 0);
+  if (abs % 100 >= 11 && abs % 100 <= 14) return 'кредитов';
+  if (abs % 10 === 1) return 'кредит';
+  if (abs % 10 >= 2 && abs % 10 <= 4) return 'кредита';
+  return 'кредитов';
+}
+
+function setBalance(value) {
+  const next = Number(value);
+  if (!Number.isFinite(next)) return;
+  balance = next;
+  if (!creditsEl) return;
+  creditsEl.textContent = next + ' ' + creditsWord(next);
+  creditsEl.classList.remove('bump');
+  void creditsEl.offsetWidth;   // перезапускаем анимацию, даже если она уже шла
+  creditsEl.classList.add('bump');
+}
+
+function toast(text) {
+  toastEl.textContent = text;
+  toastEl.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2600);
+}
+
+async function topUp() {
+  if (!topUpBtn) return;
+  topUpBtn.disabled = true;
+  try {
+    const data = await api('/api/balance/topup', { method: 'POST' });
+    setBalance(data.balance);
+    toast('Баланс пополнен на ' + data.amount + ' кредитов');
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    topUpBtn.disabled = false;
+  }
+}
+
+if (topUpBtn) topUpBtn.addEventListener('click', topUp);
+
+// ---------- Режим ИИ: API или локальная модель ----------
+async function refreshLocalStatus() {
+  if (!localModel) return;
+  const token = ++localStatusToken;
+  const label = localModel.dataset.label || 'Локальная модель';
+  localModel.classList.remove('ok', 'bad');
+  localModel.textContent = label + ' · проверяю…';
+  try {
+    const data = await api('/api/local/status');
+    if (token !== localStatusToken) return;   // пока проверяли, режим уже переключили
+    localModel.textContent = label + ' · ' + (data.available ? 'готова' : data.detail);
+    localModel.classList.add(data.available ? 'ok' : 'bad');
+    localModel.title = data.available
+      ? 'Локальная модель готова'
+      : data.detail + '. ' + data.hint;
+  } catch (err) {
+    if (token !== localStatusToken) return;
+    localModel.textContent = label + ' · не проверена';
+    localModel.classList.add('bad');
+    localModel.title = err.message;
+  }
+}
+
+function setMode(mode, persist = true) {
+  aiMode = mode === 'local' ? 'local' : 'api';
+  modeButtons.forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.mode === aiMode);
+    btn.setAttribute('aria-pressed', btn.dataset.mode === aiMode ? 'true' : 'false');
+  });
+  if (apiModelPick) apiModelPick.classList.toggle('is-hidden', aiMode !== 'api');
+  if (localModel) localModel.classList.toggle('is-hidden', aiMode !== 'local');
+  attachBtn.disabled = aiMode === 'local';
+  attachBtn.title = aiMode === 'local'
+    ? 'Локальная модель не видит картинки'
+    : 'Прикрепить картинку';
+  if (persist) {
+    try { localStorage.setItem('aiMode', aiMode); } catch (e) { /* ignore */ }
+  }
+  if (aiMode === 'local') {
+    refreshLocalStatus();
+    if (attachments.length) {
+      toast('Локальная модель не видит картинки — уберите их или переключитесь на API');
+    }
+  }
+  updateSendBtn();
+}
+
+modeButtons.forEach((btn) => btn.addEventListener('click', () => setMode(btn.dataset.mode)));
 
 function updateSendBtn() {
   sendBtn.disabled = sending || (!textarea.value.trim() && attachments.length === 0);
@@ -241,6 +344,11 @@ try {
 modelSelect.addEventListener('change', () => {
   try { localStorage.setItem('chatModel', modelSelect.value); } catch (e) { /* ignore */ }
 });
+
+// Вспоминаем, каким режимом пользовались в прошлый раз (по умолчанию — API).
+let savedMode = null;
+try { savedMode = localStorage.getItem('aiMode'); } catch (e) { /* ignore */ }
+setMode(savedMode === 'local' ? 'local' : 'api', false);
 
 // ---------- Картинки ----------
 // Уменьшаем и превращаем в JPEG, чтобы быстро отправлять и экономить токены.
@@ -552,6 +660,7 @@ async function streamReply(url, body, msg) {
       if (event.error) throw new Error(event.error);
       if (event.delta) { text += event.delta; msg.update(text); }
       if (event.done) title = event.title;
+      if (event.balance !== undefined) setBalance(event.balance);
     }
   }
   if (title === null) throw new Error('Ответ оборвался, попробуйте ещё раз');
@@ -587,6 +696,14 @@ async function sendMessage() {
   const text = textarea.value.trim();
   const images = attachments;
   if ((!text && images.length === 0) || sending) return;
+  if (aiMode === 'local' && images.length) {
+    toast('Локальная модель не видит картинки — уберите их или переключитесь на API');
+    return;
+  }
+  if (balance < 1) {
+    toast('Кредиты закончились — нажмите «+5» вверху');
+    return;
+  }
 
   attachments = [];
   textarea.value = '';
@@ -608,15 +725,23 @@ async function sendMessage() {
       return;
     }
   }
-  await askAI('/api/chats/' + currentChatId + '/messages', { text, images, model: modelSelect.value });
+  await askAI('/api/chats/' + currentChatId + '/messages', {
+    text, images, model: modelSelect.value, mode: aiMode,
+  });
 }
 
 // «Переспросить»: убираем последний ответ и просим заново выбранной моделью
 async function regenerate() {
   if (sending || currentChatId === null) return;
+  if (balance < 1) {
+    toast('Кредиты закончились — нажмите «+5» вверху');
+    return;
+  }
   const last = messagesEl.lastElementChild;
   if (last && last.classList.contains('bot')) last.remove();
-  await askAI('/api/chats/' + currentChatId + '/regenerate', { model: modelSelect.value });
+  await askAI('/api/chats/' + currentChatId + '/regenerate', {
+    model: modelSelect.value, mode: aiMode,
+  });
 }
 
 sendBtn.addEventListener('click', sendMessage);

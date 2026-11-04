@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  {% include '_head.html' %}
+  <title>Транзакции</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='transactions.css') }}">
+</head>
+<body class="wallet-page">
+  <header class="topbar">
+    <div class="logo">Баланс</div>
+    <div class="right">
+      <span class="credits" id="credits">{{ user.balance }} {{ user.balance|credits_word }}</span>
+      <button class="btn btn-accent js-topup" type="button" title="Добавить 5 кредитов">+5</button>
+      <a href="/dashboard" class="btn btn-ghost">Чат</a>
+      <a href="/games" class="btn btn-ghost">Игры</a>
+      <a href="/logout" class="btn btn-ghost">Выйти</a>
+    </div>
+  </header>
+
+  <main class="wallet">
+    <h1 class="wallet-title">Транзакции</h1>
+    <p class="wallet-subtitle">
+      Каждый запрос к ИИ — через API или локально — списывает 1 кредит.
+      Здесь видно все списания и пополнения — и сколько осталось на балансе после каждого.
+    </p>
+
+    <section class="stats" aria-label="Сводка по балансу">
+      <div class="stat stat-main">
+        <span class="stat-label">Сейчас на балансе</span>
+        <div class="stat-number">
+          <strong class="stat-value">{{ user.balance }}</strong>
+          <span class="stat-unit">{{ user.balance|credits_word }}</span>
+        </div>
+        <button class="btn btn-accent js-topup" type="button">Пополнить +5</button>
+      </div>
+      <div class="stat">
+        <span class="stat-label">Потрачено за всё время</span>
+        <div class="stat-number">
+          <strong class="stat-value">{{ stats.spent }}</strong>
+          <span class="stat-unit">{{ stats.spent|credits_word }}</span>
+        </div>
+      </div>
+      <div class="stat">
+        <span class="stat-label">Пополнено</span>
+        <div class="stat-number">
+          <strong class="stat-value">{{ stats.topped_up }}</strong>
+          <span class="stat-unit">{{ stats.topped_up|credits_word }}</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="tx-card" aria-label="История транзакций">
+      <div class="tx-head">
+        <h2>История операций</h2>
+        <span class="tx-count">Всего: {{ stats.total }}</span>
+      </div>
+
+      <div class="tx-list">
+        {% for t in transactions %}
+        <div class="tx-row">
+          <span class="tx-mark {{ 'plus' if t.amount > 0 else 'minus' }}" aria-hidden="true">{{ '+' if t.amount > 0 else '−' }}</span>
+          <div class="tx-info">
+            <span class="tx-desc">{{ t.description }}</span>
+            <span class="tx-date">{{ t.created_at|datetime_ru }}</span>
+          </div>
+          <div class="tx-right">
+            <span class="tx-amount {{ 'plus' if t.amount > 0 else 'minus' }}">{{ '+' if t.amount > 0 else '−' }}{{ t.amount|abs }}</span>
+            <span class="tx-after">остаток: {{ t.balance_after }}</span>
+          </div>
+        </div>
+        {% else %}
+        <div class="tx-empty">
+          <p>Пока нет операций.</p>
+          <p class="tx-empty-hint">Отправьте сообщение в чат — здесь появится списание.</p>
+        </div>
+        {% endfor %}
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="{{ url_for('static', filename='transactions.js') }}" defer></script>
+</body>
+</html>

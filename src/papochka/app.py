@@ -5,7 +5,10 @@ import json
 import os
 import re
 import sqlite3
+import urllib.error
+import urllib.request
 import uuid
+from datetime import datetime
 from functools import wraps
 
 from dotenv import load_dotenv
@@ -58,6 +61,26 @@ MODELS = [
 ]
 MODEL_IDS = [m for m, _ in MODELS]
 
+# ---------- Локальная модель (Ollama) ----------
+# По умолчанию Qwen3 1.7B — небольшая модель, которая помещается в память
+# обычного ноутбука. Запросы к ней, как и к API, стоят 1 кредит.
+OLLAMA_BASE_URL = env("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+OLLAMA_MODEL = env("OLLAMA_MODEL", "qwen3:1.7b")
+OLLAMA_LABEL = env("OLLAMA_LABEL", "Qwen3 1.7B")
+LOCAL_TIMEOUT = 180   # первая загрузка модели в память бывает небыстрой
+# Локальный адрес не должен уходить в системный прокси, если он вдруг настроен.
+LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+# Кредиты: каждый запрос через API стоит 1, кнопка «Пополнить» добавляет 5.
+REQUEST_COST = 1
+TOPUP_AMOUNT = 5
+MODEL_SHORT_NAMES = {model_id: label.split(" · ")[0] for model_id, label in MODELS}
+
+
+class AIUnavailable(Exception):
+    """ИИ не настроен или не ответил — такой запрос не списывает кредит."""
+
+
 # Картинки в чате: сохраняем в instance/uploads, формат определяем по первым байтам
 UPLOAD_DIR = os.path.join(app.instance_path, "uploads")
 MAX_IMAGES = 3
@@ -106,10 +129,19 @@ CREATE TABLE IF NOT EXISTS messages (
     images TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS transactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    amount INTEGER NOT NULL,
+    balance_after INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
 """
 
-# В школьной базе users уже есть; создаём только таблицы чатов.
-MYSQL_CHAT_SCHEMA = [
+# В школьной базе users уже есть; создаём только таблицы чатов и транзакций.
+MYSQL_SCHEMA = [
     """CREATE TABLE IF NOT EXISTS chats (
         id INT AUTO_INCREMENT PRIMARY KEY,
         user_id INT NOT NULL,
@@ -123,6 +155,16 @@ MYSQL_CHAT_SCHEMA = [
         content TEXT NOT NULL,
         images TEXT,
         created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    ) CHARACTER SET utf8mb4""",
+    """CREATE TABLE IF NOT EXISTS transactions (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        user_id INT NOT NULL,
+        amount INT NOT NULL,
+        balance_after INT NOT NULL,
+        kind VARCHAR(16) NOT NULL,
+        description VARCHAR(255) NOT NULL DEFAULT '',
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_transactions_user (user_id)
     ) CHARACTER SET utf8mb4""",
 ]
 
@@ -153,7 +195,7 @@ def get_db():
             )
             if not _mysql_schema_ready:
                 cur = g.db.cursor()
-                for stmt in MYSQL_CHAT_SCHEMA:
+                for stmt in MYSQL_SCHEMA:
                     cur.execute(stmt)
                 cur.execute("SHOW COLUMNS FROM messages LIKE 'images'")
                 if not cur.fetchall():  # база создана до появления картинок
@@ -212,6 +254,99 @@ def fetch_user(email):
         (email,),
         one=True,
     )
+
+
+# ========== КРЕДИТЫ И ТРАНЗАКЦИИ ==========
+@app.template_filter("credits_word")
+def credits_word(number):
+    """1000 кредитов, 1 кредит, 2 кредита — правильная форма для интерфейса."""
+    try:
+        n = abs(int(number))
+    except (TypeError, ValueError):
+        return "кредитов"
+    if n % 100 in (11, 12, 13, 14):
+        return "кредитов"
+    if n % 10 == 1:
+        return "кредит"
+    if n % 10 in (2, 3, 4):
+        return "кредита"
+    return "кредитов"
+
+
+@app.template_filter("datetime_ru")
+def datetime_ru(value):
+    """Дата транзакции в привычном виде: 04.11.2026, 23:05."""
+    text = str(value or "")[:19]
+    try:
+        return datetime.strptime(text, "%Y-%m-%d %H:%M:%S").strftime("%d.%m.%Y, %H:%M")
+    except ValueError:
+        return value
+
+
+def local_timestamp():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def change_balance(user_id, amount, kind, description):
+    """Атомарно меняет баланс и записывает транзакцию.
+
+    Возвращает новый баланс или None, если для списания не хватило кредитов.
+    """
+    description = (description or "")[:255]
+    db = get_db()
+    if DB_BACKEND == "mysql":
+        cur = db.cursor()
+        cur.execute(
+            "UPDATE `users` SET `balance` = `balance` + %s "
+            "WHERE `id` = %s AND `balance` + %s >= 0",
+            (amount, user_id, amount),
+        )
+        if cur.rowcount == 0:
+            db.rollback()
+            return None
+        cur.execute("SELECT `balance` FROM `users` WHERE `id` = %s", (user_id,))
+        balance = cur.fetchone()[0]
+        cur.execute(
+            "INSERT INTO `transactions`"
+            "(`user_id`, `amount`, `balance_after`, `kind`, `description`, `created_at`) "
+            "VALUES (%s, %s, %s, %s, %s, %s)",
+            (user_id, amount, balance, kind, description, local_timestamp()),
+        )
+        db.commit()
+    else:
+        cur = db.execute(
+            "UPDATE `users` SET `balance` = `balance` + ? "
+            "WHERE `id` = ? AND `balance` + ? >= 0",
+            (amount, user_id, amount),
+        )
+        if cur.rowcount == 0:
+            db.rollback()
+            return None
+        balance = db.execute(
+            "SELECT `balance` FROM `users` WHERE `id` = ?", (user_id,)
+        ).fetchone()[0]
+        db.execute(
+            "INSERT INTO `transactions`"
+            "(`user_id`, `amount`, `balance_after`, `kind`, `description`, `created_at`) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (user_id, amount, balance, kind, description, local_timestamp()),
+        )
+        db.commit()
+    return balance
+
+
+def spend_description(chat_title, model, mode="api"):
+    """Понятная подпись списания: в каком чате и на какой модели был запрос."""
+    if mode == "local":
+        model_name = OLLAMA_LABEL
+        suffix = " · локально"
+    else:
+        model_name = MODEL_SHORT_NAMES.get(model, model)
+        suffix = ""
+    title = (chat_title or "").strip()
+    if title and title != "Новый чат":
+        return "Чат «%s» · %s%s" % (title[:60], model_name, suffix)
+    return "Запрос к ИИ · %s%s" % (model_name, suffix)
 
 
 def json_error(message, status):
@@ -384,8 +519,7 @@ def stream_ai(messages, model):
     """Отдаёт ответ кусками по мере печати. Если модель недоступна ещё до первого
     куска — пробует соседние из списка."""
     if not AI_API_KEY:
-        yield "ИИ пока не подключён: в файле .env не задан AI_API_KEY."
-        return
+        raise AIUnavailable("ИИ пока не подключён: в файле .env не задан AI_API_KEY.")
 
     import anthropic
 
@@ -420,23 +554,137 @@ def stream_ai(messages, model):
         app.logger.warning("Модель %s вернула пустой ответ", name)
     if last_error:
         raise last_error
-    yield "Не получилось получить ответ, попробуйте ещё раз."
+    raise AIUnavailable("Не получилось получить ответ, попробуйте ещё раз.")
 
 
 def pick_model(req):
     return req.get("model") if req.get("model") in MODEL_IDS else MODEL_IDS[0]
 
 
-def reply_stream(chat_id, title, model):
+def pick_mode(req):
+    """api — Tokenator по ключу, local — Ollama на этом же компьютере."""
+    return "local" if req.get("mode") == "local" else "api"
+
+
+def to_local_messages(rows):
+    """Сообщения для Ollama: только текст. Локальная Qwen не видит картинки."""
+    result = []
+    for row in rows:  # от новых к старым
+        text = (row["content"] or "").strip()
+        if not text and row["images"]:
+            text = "Что на этом изображении?"
+        result.append({"role": row["role"], "content": text})
+    result.reverse()
+    while result and result[0]["role"] != "user":
+        result.pop(0)
+    merged = []
+    for msg in result:
+        if merged and merged[-1]["role"] == msg["role"]:
+            merged[-1]["content"] += "\n" + msg["content"]
+        else:
+            merged.append(msg)
+    return merged
+
+
+def local_status():
+    """Запущена ли Ollama и скачана ли нужная модель. Возвращает (да/нет, подпись)."""
+    url = OLLAMA_BASE_URL.rstrip("/") + "/api/tags"
+    try:
+        with LOCAL_OPENER.open(url, timeout=2) as resp:
+            data = json.load(resp)
+    except (urllib.error.URLError, OSError, ValueError):
+        return False, "Ollama не запущена"
+    names = [str(item.get("name", "")) for item in data.get("models", [])]
+    wanted = OLLAMA_MODEL
+    present = wanted in names or (wanted + ":latest") in names
+    if not present and ":" not in wanted:
+        present = any(name.split(":")[0] == wanted for name in names)
+    if present:
+        return True, "готова"
+    return False, "модель не скачана"
+
+
+def local_error(detail):
+    """Понятный текст вместо технической ошибки Ollama."""
+    text = str(detail or "")
+    if "not found" in text.lower() or "pull" in text.lower():
+        return (
+            "Локальная модель не найдена. Установите её в Ollama "
+            "(ollama pull или ollama create)."
+        )
+    if text:
+        return "Локальная модель не ответила: %s" % text[:200]
+    return "Локальная модель не ответила, попробуйте ещё раз."
+
+
+def stream_local(messages, model):
+    """Потоковый ответ локальной модели через Ollama (HTTP API)."""
+    prompt = system_prompt()
+    chat = ([{"role": "system", "content": prompt}] if prompt else []) + messages
+    payload = {
+        "model": model,
+        "messages": chat,
+        "stream": True,
+        "options": {"temperature": 0.7, "num_ctx": 4096, "num_predict": AI_MAX_TOKENS},
+    }
+    # Qwen3 умеет «думать»; в чате это долго и не нужно. Другим моделям
+    # (например, Dolphin) этот параметр не передаём.
+    if "qwen3" in model.lower():
+        payload["think"] = False
+    url = OLLAMA_BASE_URL.rstrip("/") + "/api/chat"
+    started = False
+    for attempt in (0, 1):
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with LOCAL_OPENER.open(req, timeout=LOCAL_TIMEOUT) as resp:
+                for raw in resp:
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if event.get("error"):
+                        raise AIUnavailable(local_error(event["error"]))
+                    piece = (event.get("message") or {}).get("content") or ""
+                    if piece:
+                        started = True
+                        yield piece
+                    if event.get("done"):
+                        return
+            return
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")
+            # Старые версии Ollama могут не знать параметр think — пробуем без него.
+            if attempt == 0 and not started and "think" in detail.lower():
+                payload.pop("think", None)
+                continue
+            raise AIUnavailable(local_error(detail)) from exc
+        except (urllib.error.URLError, OSError) as exc:
+            raise AIUnavailable(
+                "Ollama не запущена. Запустите её командой: ollama serve"
+            ) from exc
+
+
+def reply_stream(chat_id, title, model, user_id, mode="api"):
     """Потоковый ответ ИИ в формате NDJSON: {"delta": ...} по кускам,
-    в конце {"done": true, "title": ...} или {"error": ...}."""
+    в конце {"done": true, "title": ..., "balance": ...} или {"error": ...}.
+
+    Кредит списывается после успешного ответа — и через API, и локально.
+    """
     rows = run(
         "SELECT role, content, images FROM `messages` WHERE `chat_id` = %s "
         "ORDER BY `id` DESC LIMIT %s",
         (chat_id, HISTORY_LIMIT),
         many=True,
     )
-    messages = to_ai_messages(rows)
+    messages = to_local_messages(rows) if mode == "local" else to_ai_messages(rows)
 
     def line(obj):
         return json.dumps(obj, ensure_ascii=False) + "\n"
@@ -444,19 +692,42 @@ def reply_stream(chat_id, title, model):
     def generate():
         parts = []
         try:
-            for piece in stream_ai(messages, model):
+            if mode == "local":
+                source = stream_local(messages, OLLAMA_MODEL)
+            else:
+                source = stream_ai(messages, model)
+            for piece in source:
                 parts.append(piece)
                 yield line({"delta": piece})
+        except AIUnavailable as exc:
+            yield line({"error": str(exc)})
+            return
         except Exception:
             app.logger.exception("Ошибка запроса к ИИ")
             yield line({"error": "ИИ сейчас недоступен, попробуйте ещё раз"})
+            return
+        if not parts:
+            yield line({"error": "Модель вернула пустой ответ, попробуйте ещё раз"})
             return
         run(
             "INSERT INTO `messages`(`chat_id`, `role`, `content`) VALUES (%s, 'assistant', %s)",
             (chat_id, "".join(parts).strip()),
             commit=True,
         )
-        yield line({"done": True, "title": title})
+        try:
+            balance = change_balance(
+                user_id,
+                -REQUEST_COST,
+                "charge",
+                spend_description(title, model, mode),
+            )
+        except DBError:
+            app.logger.exception("Не удалось списать кредит за запрос к ИИ")
+            balance = None
+        done = {"done": True, "title": title, "mode": mode}
+        if balance is not None:
+            done["balance"] = balance
+        yield line(done)
 
     return Response(
         stream_with_context(generate()),
@@ -531,6 +802,16 @@ def api_chat_send(chat_id):
         return json_error("Чат не найден", 404)
 
     req = request.get_json(silent=True) or {}
+    mode = pick_mode(req)
+    if g.user["balance"] < REQUEST_COST:
+        return json_error(
+            "Недостаточно кредитов — пополните баланс кнопкой «+%d»" % TOPUP_AMOUNT, 402
+        )
+    if mode == "local" and req.get("images"):
+        return json_error(
+            "Локальная модель не видит картинки — переключитесь на API", 400
+        )
+
     text = str(req.get("text", "")).strip()
     try:
         images = save_images(req.get("images") or [])
@@ -549,7 +830,7 @@ def api_chat_send(chat_id):
         chat["title"] = text[:40] or "Изображение"
         run("UPDATE `chats` SET `title` = %s WHERE `id` = %s", (chat["title"], chat_id))
     get_db().commit()  # фиксируем сообщение до обращения к ИИ
-    return reply_stream(chat_id, chat["title"], pick_model(req))
+    return reply_stream(chat_id, chat["title"], pick_model(req), g.user["id"], mode)
 
 
 @app.route("/api/chats/<int:chat_id>/regenerate", methods=["POST"])
@@ -559,6 +840,12 @@ def api_chat_regenerate(chat_id):
     chat = own_chat(chat_id)
     if not chat:
         return json_error("Чат не найден", 404)
+    req = request.get_json(silent=True) or {}
+    mode = pick_mode(req)
+    if g.user["balance"] < REQUEST_COST:
+        return json_error(
+            "Недостаточно кредитов — пополните баланс кнопкой «+%d»" % TOPUP_AMOUNT, 402
+        )
     last = run(
         "SELECT id, role FROM `messages` WHERE `chat_id` = %s ORDER BY `id` DESC LIMIT 1",
         (chat_id,),
@@ -568,7 +855,9 @@ def api_chat_regenerate(chat_id):
         return json_error("В чате пока нет сообщений", 400)
     if last["role"] == "assistant":
         run("DELETE FROM `messages` WHERE `id` = %s", (last["id"],), commit=True)
-    return reply_stream(chat_id, chat["title"], pick_model(request.get_json(silent=True) or {}))
+    return reply_stream(
+        chat_id, chat["title"], pick_model(req), g.user["id"], mode
+    )
 
 
 @app.route("/api/chats/<int:chat_id>", methods=["PATCH"])
@@ -581,6 +870,38 @@ def api_chat_rename(chat_id):
         return json_error("Название не может быть пустым", 400)
     run("UPDATE `chats` SET `title` = %s WHERE `id` = %s", (title, chat_id), commit=True)
     return jsonify({"success": True, "title": title})
+
+
+@app.route("/api/balance/topup", methods=["POST"])
+@api_login_required
+def api_balance_topup():
+    """Пополнение баланса на фиксированные +5 кредитов."""
+    balance = change_balance(g.user["id"], TOPUP_AMOUNT, "topup", "Пополнение баланса")
+    if balance is None:
+        return json_error("Не удалось пополнить баланс", 500)
+    return jsonify({"success": True, "balance": balance, "amount": TOPUP_AMOUNT})
+
+
+@app.route("/api/local/status", methods=["GET"])
+@api_login_required
+def api_local_status():
+    """Готова ли локальная модель: запущена ли Ollama и скачана ли Qwen."""
+    available, detail = local_status()
+    hint = ""
+    if not available:
+        hint = (
+            "Запустите Ollama: ollama serve"
+            if detail == "Ollama не запущена"
+            else "Установите модель в Ollama (ollama pull или ollama create)."
+        )
+    return jsonify({
+        "success": True,
+        "available": available,
+        "model": OLLAMA_MODEL,
+        "label": OLLAMA_LABEL,
+        "detail": detail,
+        "hint": hint,
+    })
 
 
 @app.route("/uploads/<name>")
@@ -616,7 +937,42 @@ def dashboard():
     if not user:
         session.clear()
         return redirect(url_for("login"))
-    return render_template("dashboard.html", user=user, models=MODELS)
+    return render_template(
+        "dashboard.html",
+        user=user,
+        models=MODELS,
+        local_model=OLLAMA_LABEL,
+        local_model_id=OLLAMA_MODEL,
+    )
+
+
+@app.route("/transactions")
+@login_required
+def transactions():
+    user = fetch_user(session["user_email"])
+    if not user:
+        session.clear()
+        return redirect(url_for("login"))
+    history = run(
+        "SELECT amount, balance_after, kind, description, created_at "
+        "FROM `transactions` WHERE `user_id` = %s ORDER BY `id` DESC",
+        (user["id"],),
+        many=True,
+    )
+    stats = run(
+        "SELECT "
+        "COALESCE(SUM(CASE WHEN `amount` < 0 THEN -`amount` ELSE 0 END), 0) AS spent, "
+        "COALESCE(SUM(CASE WHEN `amount` > 0 THEN `amount` ELSE 0 END), 0) AS topped_up, "
+        "COUNT(*) AS total "
+        "FROM `transactions` WHERE `user_id` = %s",
+        (user["id"],),
+        one=True,
+    ) or {"spent": 0, "topped_up": 0, "total": 0}
+    for key in ("spent", "topped_up", "total"):
+        stats[key] = int(stats[key] or 0)
+    return render_template(
+        "transactions.html", user=user, transactions=history, stats=stats
+    )
 
 
 @app.route("/games")
