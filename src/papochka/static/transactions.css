@@ -74,7 +74,24 @@ body.wallet-page { min-height: 100vh; display: flex; flex-direction: column; }
   padding: 14px 16px 10px;
 }
 .tx-head h2 { font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+.tx-head-right { display: flex; align-items: center; gap: 10px; }
 .tx-count { font-size: 13px; color: #77738a; white-space: nowrap; }
+.tx-clear {
+  font-family: var(--font);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  color: #8b2f2a;
+  background: #f0eaf3;
+  border: none;
+  border-radius: var(--pill);
+  padding: 7px 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s, opacity 0.15s;
+}
+.tx-clear:hover { background: #f8d7d4; }
+.tx-clear:disabled { opacity: 0.5; cursor: not-allowed; }
 
 .tx-list { display: flex; flex-direction: column; }
 .tx-row {

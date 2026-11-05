@@ -34,3 +34,33 @@ async function topUp() {
 }
 
 topupButtons.forEach((btn) => btn.addEventListener('click', topUp));
+
+const clearBtn = document.getElementById('clearHistoryBtn');
+
+async function clearHistory() {
+  if (!clearBtn) return;
+  const ok = confirm('Очистить историю транзакций? Баланс не изменится, статистика по истории обнулится.');
+  if (!ok) return;
+  clearBtn.disabled = true;
+  try {
+    const res = await fetch('/api/transactions', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+    });
+    if (res.status === 401) {
+      window.location = '/login';
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Не удалось очистить историю');
+    }
+    toast('История транзакций очищена');
+    setTimeout(() => window.location.reload(), 450);
+  } catch (err) {
+    toast(err.message);
+    clearBtn.disabled = false;
+  }
+}
+
+if (clearBtn) clearBtn.addEventListener('click', clearHistory);

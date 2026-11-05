@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import os
+import random
 import re
 import sqlite3
 import urllib.error
@@ -70,6 +71,12 @@ OLLAMA_LABEL = env("OLLAMA_LABEL", "Qwen3 1.7B")
 LOCAL_TIMEOUT = 180   # первая загрузка модели в память бывает небыстрой
 # Локальный адрес не должен уходить в системный прокси, если он вдруг настроен.
 LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# Маленькая Qwen склонна копировать свой прошлый ответ, если вопрос похож.
+# Добавляем это только локальной модели, API-промт не трогаем.
+LOCAL_SYSTEM_SUFFIX = (
+    "Не повторяй и не копируй свои предыдущие ответы. "
+    "На каждый новый вопрос отвечай заново, даже если он похож на предыдущий."
+)
 
 # Кредиты: каждый запрос через API стоит 1, кнопка «Пополнить» добавляет 5.
 REQUEST_COST = 1
@@ -335,8 +342,8 @@ def change_balance(user_id, amount, kind, description):
     return balance
 
 
-def spend_description(chat_title, model, mode="api"):
-    """Понятная подпись списания: в каком чате и на какой модели был запрос."""
+def spend_description(chat_title, model, mode="api", prompt=""):
+    """Понятная подпись списания: чат, модель и короткий фрагмент запроса."""
     if mode == "local":
         model_name = OLLAMA_LABEL
         suffix = " · локально"
@@ -345,8 +352,13 @@ def spend_description(chat_title, model, mode="api"):
         suffix = ""
     title = (chat_title or "").strip()
     if title and title != "Новый чат":
-        return "Чат «%s» · %s%s" % (title[:60], model_name, suffix)
-    return "Запрос к ИИ · %s%s" % (model_name, suffix)
+        base = "Чат «%s» · %s%s" % (title[:60], model_name, suffix)
+    else:
+        base = "Запрос к ИИ · %s%s" % (model_name, suffix)
+    prompt = re.sub(r"\s+", " ", prompt or "").strip()
+    if prompt:
+        base += " · «%s»" % prompt[:60]
+    return base
 
 
 def json_error(message, status):
@@ -620,12 +632,26 @@ def local_error(detail):
 def stream_local(messages, model):
     """Потоковый ответ локальной модели через Ollama (HTTP API)."""
     prompt = system_prompt()
-    chat = ([{"role": "system", "content": prompt}] if prompt else []) + messages
+    prompt = (prompt + "\n\n" + LOCAL_SYSTEM_SUFFIX) if prompt else LOCAL_SYSTEM_SUFFIX
+    chat = [{"role": "system", "content": prompt}] + messages
     payload = {
         "model": model,
         "messages": chat,
         "stream": True,
-        "options": {"temperature": 0.7, "num_ctx": 4096, "num_predict": AI_MAX_TOKENS},
+        "options": {
+            "temperature": 0.85,
+            "top_p": 0.95,
+            "top_k": 40,
+            "repeat_penalty": 1.1,
+            "repeat_last_n": 256,
+            "presence_penalty": 0.5,
+            "frequency_penalty": 0.5,
+            "num_ctx": 4096,
+            "num_predict": AI_MAX_TOKENS,
+            # Новый seed на каждый запрос: «Переспросить» не будет давать
+            # тот же самый ответ ток в ток.
+            "seed": random.randint(0, 2**31 - 1),
+        },
     }
     # Qwen3 умеет «думать»; в чате это долго и не нужно. Другим моделям
     # (например, Dolphin) этот параметр не передаём.
@@ -685,6 +711,13 @@ def reply_stream(chat_id, title, model, user_id, mode="api"):
         many=True,
     )
     messages = to_local_messages(rows) if mode == "local" else to_ai_messages(rows)
+    prompt_preview = ""
+    for row in rows:  # от новых к старым: первый user — последний вопрос
+        if row["role"] == "user":
+            prompt_preview = (row["content"] or "").strip()
+            if not prompt_preview and row["images"]:
+                prompt_preview = "изображение"
+            break
 
     def line(obj):
         return json.dumps(obj, ensure_ascii=False) + "\n"
@@ -719,7 +752,7 @@ def reply_stream(chat_id, title, model, user_id, mode="api"):
                 user_id,
                 -REQUEST_COST,
                 "charge",
-                spend_description(title, model, mode),
+                spend_description(title, model, mode, prompt_preview),
             )
         except DBError:
             app.logger.exception("Не удалось списать кредит за запрос к ИИ")
@@ -880,6 +913,14 @@ def api_balance_topup():
     if balance is None:
         return json_error("Не удалось пополнить баланс", 500)
     return jsonify({"success": True, "balance": balance, "amount": TOPUP_AMOUNT})
+
+
+@app.route("/api/transactions", methods=["DELETE"])
+@api_login_required
+def api_transactions_clear():
+    """Очищает историю транзакций. Баланс и чаты не трогает."""
+    run("DELETE FROM `transactions` WHERE `user_id` = %s", (g.user["id"],), commit=True)
+    return jsonify({"success": True})
 
 
 @app.route("/api/local/status", methods=["GET"])
